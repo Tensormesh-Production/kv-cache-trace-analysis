@@ -2,8 +2,8 @@
 # End-to-end test of tm-trace on a cluster: start, status, analyze (every
 # format, one format and model, a custom format, a failure), the Tensormesh
 # Platform path with a stand-in platform collector, stop (also in a namespace
-# that existed before start), a user with rights in one namespace only, and the
-# KServe input with simulated KServe events.
+# that existed before start), a user with rights in one namespace only (with a
+# quota), the KServe input with simulated KServe events, and start run again.
 # Usage: test/tool-test.sh IMAGE TM_TRACE   (IMAGE must be available to the nodes)
 set -eu
 
@@ -40,11 +40,23 @@ load() {
 
 cd "$work"
 
-# 1. start: collector ready, settings printed
-"$tool" start -n "$ns" --max-size 5Gi > start.txt
+# 1. start: collector ready, settings printed; status before any traffic; start
+# again keeps the volume size and the node selector
+"$tool" start -n "$ns" --max-size 5Gi --node-selector kubernetes.io/os=linux > start.txt
 cat start.txt
 grep -q -- "--otlp-endpoint http://trace-collector.$ns.svc:4317" start.txt
+grep -q "run tm-trace start --kserve" start.txt
 kubectl -n "$ns" get configmap trace-collector -o jsonpath='{.data.config\.yaml}' | grep -q "max_backups: 8$"
+"$tool" status -n "$ns" | tee status-empty.txt
+grep -q "^No request records yet" status-empty.txt
+grep -q "^Send traces to http://trace-collector.$ns.svc:4317\.$" status-empty.txt
+"$tool" start -n "$ns" > restart.txt
+grep -q "already runs in namespace $ns: it keeps its trace files and settings" restart.txt
+if "$tool" start -n "$ns" --max-size 6Gi > resize.txt 2>&1 || ! grep -q -- "with a 5Gi volume already runs in namespace $ns; --max-size applies to a new one" resize.txt; then
+    cat resize.txt; echo "FAIL: start again with another --max-size"; exit 1
+fi
+kubectl -n "$ns" get configmap trace-collector -o jsonpath='{.data.config\.yaml}' | grep -q "max_backups: 8$"
+[ "$(kubectl -n "$ns" get deploy trace-collector -o jsonpath='{.spec.template.spec.nodeSelector.kubernetes\.io/os}')" = linux ]
 echo "ok start"
 
 # 2. Synthetic traces of both formats
@@ -59,11 +71,12 @@ grep -q "300 spans (LMCache) and 300 log records (NVIDIA Dynamo)" status.txt
 echo "ok status"
 
 # 4. analyze: every format with records, then one format and model, then custom
-analyze -n "$ns"
+analyze -n "$ns" | tee analyze.txt
 python3 "$root/test/check_report.py" report-lmcache.html "$root/test/expected-lmcache.json"
 python3 "$root/test/check_report.py" report-dynamo.html "$root/test/expected-dynamo.json"
+grep -q "^    tm-trace analyze -n $ns --format dynamo --model model-b$" analyze.txt
 analyze -n "$ns" --format dynamo --model model-b
-grep -q model-b report-dynamo.html && ! grep -q model-a report-dynamo.html
+grep -q model-b report-dynamo-model-b.html && ! grep -q model-a report-dynamo-model-b.html
 analyze -n "$ns" --custom-format "$root/test/custom_dynamo.py"
 python3 "$root/test/check_report.py" report-custom.html "$root/test/expected-dynamo.json"
 if [ -n "$(kubectl -n "$ns" get jobs -l app.kubernetes.io/name=trace-analyzer -o name)" ]; then
@@ -155,8 +168,17 @@ fi
 kubectl -n "$prj" create configmap trace-loader --from-file="$root/test/loader.py"
 load "$prj" lmcache http://trace-collector:4318
 sleep 10
+kubectl -n "$prj" create quota cpu --hard=limits.cpu=3
+kubectl -n "$prj" wait quota/cpu --for=jsonpath='{.status.used.limits\.cpu}'=2 --timeout=60s
+began=$(date +%s)
+if as_user analyze -n "$prj" --format lmcache --image "$image" --pull missing > prj-quota.txt 2>&1; then
+    echo "FAIL: exit 0 above the quota"; exit 1
+fi
+cat prj-quota.txt
+grep -q "the analyzer pod cannot be created: exceeded quota: cpu.*; lower --cpus or --memory to fit the quota" prj-quota.txt
+[ $(($(date +%s) - began)) -lt 120 ]
 rm -f report-*.html
-as_user analyze -n "$prj" --format lmcache --image "$image" --pull missing
+as_user analyze -n "$prj" --format lmcache --image "$image" --pull missing --cpus 1
 python3 "$root/test/check_report.py" report-lmcache.html "$root/test/expected-lmcache.json"
 pv=$(kubectl -n "$prj" get pvc trace-collector-data -o jsonpath='{.spec.volumeName}')
 as_user stop -n "$prj" --yes > prj-stop.txt
@@ -175,6 +197,8 @@ echo "ok one-namespace user on OpenShift stand-in"
 "$tool" start -n "$ksn" --max-size 5Gi --kserve > kserve-start.txt
 cat kserve-start.txt
 grep -q "^      url: http://trace-collector.$ksn.svc:8088/events$" kserve-start.txt
+"$tool" start -n "$ksn" > kserve-restart.txt
+grep -q "^      url: http://trace-collector.$ksn.svc:8088/events$" kserve-restart.txt
 kubectl -n "$ksn" create configmap trace-loader --from-file="$root/test/loader.py"
 load "$ksn" kserve http://trace-collector:8088/events
 sleep 10
@@ -184,5 +208,6 @@ rm -f report-*.html
 analyze -n "$ksn"
 python3 "$root/test/check_report.py" report-kserve.html "$root/test/expected-dynamo.json"
 if [ -e report-lmcache.html ] || [ -e report-dynamo.html ]; then echo "FAIL: reports without records"; exit 1; fi
-"$tool" stop -n "$ksn" --yes
+"$tool" stop -n "$ksn" --yes | tee kserve-stop.txt
+grep -q "the Dynamo environment variables and the KServe logger" kserve-stop.txt
 echo "ok kserve"

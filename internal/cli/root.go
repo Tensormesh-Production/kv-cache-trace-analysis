@@ -36,10 +36,11 @@ func NewRoot(out io.Writer, in io.Reader) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "tm-trace",
 		Short: "Measure how much of an LLM workload a KV cache can reuse",
-		Long: `tm-trace collects request traces from NVIDIA Dynamo or LMCache and analyzes
-them with the LMCache trace analyzer. The result is an HTML report of prefix and
-non-prefix hit rates for a range of cache sizes. The trace files stay in your
-cluster or on your host, and are deleted by tm-trace stop.
+		Long: `tm-trace collects request traces from LMCache (with vLLM or SGLang), NVIDIA
+Dynamo, KServe's payload logger or other routers, and analyzes them with the
+LMCache trace analyzer. The result is an HTML report of prefix and non-prefix hit
+rates for a range of cache sizes. The trace files stay in your cluster or on your
+host, and are deleted by tm-trace stop.
 
   tm-trace start     deploy the trace collector and print the trace source settings
   tm-trace status    show how much the collector has collected so far

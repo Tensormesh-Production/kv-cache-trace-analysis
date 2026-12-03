@@ -43,12 +43,16 @@ func stopKube(ctx context.Context, o *options) error {
 	if t.Kind == kube.Platform {
 		return stopPlatform(ctx, o, c, t)
 	}
+	kserve, err := c.CollectorHasKServe(ctx, t.Namespace)
+	if err != nil {
+		return err
+	}
 	owns, err := c.OwnsNamespace(ctx, t.Namespace)
 	if err != nil {
 		return err
 	}
 	if !owns {
-		return stopCollector(ctx, o, c, t)
+		return stopCollector(ctx, o, c, t, kserve)
 	}
 	if err := o.confirm(fmt.Sprintf("Delete namespace %s with the trace collector and all trace files?", t.Namespace)); err != nil {
 		return err
@@ -73,13 +77,22 @@ func stopKube(ctx context.Context, o *options) error {
 	} else {
 		o.say("Deleted namespace %s and its trace volume.", t.Namespace)
 	}
-	o.say("Remove the LMCache flags and the Dynamo environment variables from the trace sources.")
+	sayRemoveSettings(o, kserve)
 	return nil
+}
+
+// sayRemoveSettings reminds to remove the trace settings from the sources.
+func sayRemoveSettings(o *options, kserve bool) {
+	if kserve {
+		o.say("Remove the LMCache flags, the Dynamo environment variables and the KServe logger from the trace sources.")
+		return
+	}
+	o.say("Remove the LMCache flags and the Dynamo environment variables from the trace sources.")
 }
 
 // stopCollector deletes only tm-trace's objects in a namespace that tm-trace
 // did not create, or that other apps use.
-func stopCollector(ctx context.Context, o *options, c *kube.Client, t *kube.Target) error {
+func stopCollector(ctx context.Context, o *options, c *kube.Client, t *kube.Target, kserve bool) error {
 	if err := o.confirm(fmt.Sprintf("Delete the trace collector and all trace files in namespace %s? The namespace and its other apps stay.", t.Namespace)); err != nil {
 		return err
 	}
@@ -103,7 +116,7 @@ func stopCollector(ctx context.Context, o *options, c *kube.Client, t *kube.Targ
 	} else {
 		o.say("Deleted the trace collector and its trace volume. Namespace %s stays.", t.Namespace)
 	}
-	o.say("Remove the LMCache flags and the Dynamo environment variables from the trace sources.")
+	sayRemoveSettings(o, kserve)
 	return nil
 }
 
@@ -166,7 +179,7 @@ func stopDocker(ctx context.Context, o *options) error {
 	}
 	if !o.dryRun {
 		o.say("Deleted the trace files in %s.", traceDir(o.dir))
-		o.say("Remove the LMCache flags and the Dynamo environment variables from the trace sources.")
+		sayRemoveSettings(o, false)
 	}
 	return nil
 }

@@ -3,11 +3,13 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/tensormesh-production/kv-cache-trace-analysis/internal/kube"
+	"github.com/tensormesh-production/kv-cache-trace-analysis/internal/manifest"
 )
 
 func newStatus(o *options) *cobra.Command {
@@ -59,8 +61,19 @@ func statusKube(ctx context.Context, o *options) error {
 		if s.Counts.AfterDeadline > 0 {
 			o.say("Records dropped after the --duration deadline: %s.", count(s.Counts.AfterDeadline))
 		}
+		if s.Counts.Spans == 0 && s.Counts.LogRecords == 0 {
+			sayNoRecords(o, s.KServe, s.Deadline)
+		}
 	} else {
 		o.say("Request records: not available (%v).", s.CountsError)
+	}
+	if t.Kind == kube.Kit {
+		endpoint := fmt.Sprintf("http://%s.%s.svc", kube.Collector, t.Namespace)
+		if s.KServe {
+			o.say("Send traces to %s:4317, and KServe's logger to %s:%d%s.", endpoint, endpoint, manifest.KServePort, manifest.KServePath)
+		} else {
+			o.say("Send traces to %s:4317.", endpoint)
+		}
 	}
 	if s.VolumeSize != "" {
 		o.say("Trace volume: %s, %s.", t.Volume, s.VolumeSize)
@@ -86,6 +99,9 @@ func statusDocker(ctx context.Context, o *options) error {
 	}
 	if s.Files == 0 {
 		o.say("Trace files in %s: none yet.", traceDir(o.dir))
+		if s.State != "" {
+			sayNoRecords(o, false, s.Deadline)
+		}
 	} else {
 		files := "files"
 		if s.Files == 1 {
@@ -93,9 +109,26 @@ func statusDocker(ctx context.Context, o *options) error {
 		}
 		o.say("Trace files in %s: %s in %d %s, newest written %s.", traceDir(o.dir), size(s.Bytes), s.Files, files, s.Newest.Format("2006-01-02 15:04 MST"))
 	}
+	if s.State != "" {
+		host, _ := os.Hostname()
+		o.say("Send traces to http://%s:4317.", host)
+	}
 	sayCollectionEnd(o, s.Deadline)
 	o.say("For the report, run: tm-trace analyze --docker%s", dirFlag(o.dir))
 	return nil
+}
+
+// sayNoRecords says what to check when the collector has no records yet,
+// unless its --duration deadline has passed.
+func sayNoRecords(o *options, kserve bool, deadline time.Time) {
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		return
+	}
+	port := "port 4317"
+	if kserve {
+		port = "port 4317, or 8088 for KServe"
+	}
+	o.say("No request records yet: check that the trace sources use the settings from tm-trace start, and can reach the collector (%s).", port)
 }
 
 func sayCollectionEnd(o *options, deadline time.Time) {

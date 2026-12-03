@@ -12,7 +12,7 @@ The analysis needs no GPU, no LMCache installation, and no credentials. `tm-trac
 - A trace source:
   - NVIDIA Dynamo 1.4 or later, or
   - KServe 0.20 or later, with the payload logger of an InferenceService (see [KServe](#kserve)), or
-  - LMCache 0.5.7 or later in multiprocess (MP) mode, or
+  - LMCache 0.5.7 or later in multiprocess (MP) mode, with vLLM, or with SGLang 0.5.21 or later, or
   - another router that exports OpenTelemetry (OTLP) records, with a [custom trace format](#custom-trace-formats).
 - Network access from the trace source to the collector on port 4317, or 8088 for KServe.
 
@@ -32,7 +32,7 @@ It uses the current kubectl context. `--context` and `--kubeconfig` pick another
    tm-trace start
    ```
 
-2. Set them on NVIDIA Dynamo or LMCache, and let it collect traffic. To see how much it has collected so far:
+2. Set them on the trace source, and let it collect traffic. To see how much it has collected so far:
 
    ```bash
    tm-trace status
@@ -56,6 +56,7 @@ It uses the current kubectl context. `--context` and `--kubeconfig` pick another
 - The trace files stay under `--max-size` (default 50 GiB). On Kubernetes, it is the volume size. With `--docker`, `start` checks that the disk has that much free space.
 - `start --duration 24h` stops collecting after that time, for example to keep to an approved collection window. The trace files stay until `stop`.
 - `start --kserve` adds an input for KServe's payload logger. See [KServe](#kserve).
+- On Kubernetes, running `start` again keeps the collector's trace files and settings.
 - `tm-trace <command> --help` lists the options, such as `--model`, `--custom-format`, `--image` for mirrors, and `--dry-run` to see what would run.
 
 ## Manual steps with kubectl
@@ -87,7 +88,7 @@ NVIDIA Dynamo: set these environment variables on the frontend container.
   value: "8"
 ```
 
-LMCache: add these flags to the `lmcache server` command, or to `lmcache.mp.autostart.server_args` when vLLM starts the server.
+LMCache: add these flags to the `lmcache server` command, or to `lmcache.mp.autostart.server_args` when vLLM starts the server. With SGLang, add them to the `lmcache server` that SGLang uses with `--enable-lmcache`.
 
 ```text
 --enable-token-trace
