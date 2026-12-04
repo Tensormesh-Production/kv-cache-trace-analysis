@@ -22,7 +22,7 @@ type startOptions struct {
 	maxSize, storageClass, image, listen, duration string
 	nodeSelector                                   map[string]string
 	deadline                                       time.Time
-	openshift, kserve                              bool
+	openshift, kserve, maxSizeSet                  bool
 }
 
 // traceValuesFile and traceOnValues turn on the platform's request traces,
@@ -46,7 +46,9 @@ func newStart(o *options) *cobra.Command {
 		Use:   "start",
 		Short: "Deploy the trace collector and print the trace source settings",
 		Long: `Deploys the trace collector, waits until it is ready, and prints the settings
-for NVIDIA Dynamo and LMCache that send request traces to it.
+that send request traces to it: for LMCache (with vLLM or SGLang), NVIDIA Dynamo,
+KServe's payload logger with --kserve, and other routers. When run again, it keeps
+the running collector's trace files and settings.
 
 With the Tensormesh Platform, prints the settings and the helm command that turn
 on its request traces instead: the platform release is never changed by tm-trace.`,
@@ -59,6 +61,7 @@ on its request traces instead: the platform release is never changed by tm-trace
 			if _, err := manifest.Backups(size); err != nil {
 				return fmt.Errorf("--max-size: %w", err)
 			}
+			s.maxSizeSet = cmd.Flags().Changed("max-size")
 			if s.duration != "" {
 				d, err := parseDuration(s.duration)
 				if err != nil {
@@ -105,11 +108,27 @@ func startKube(ctx context.Context, o *options, s *startOptions, size resource.Q
 	} else if r != nil {
 		return startPlatform(ctx, o, s, c, r)
 	}
-	if !s.deadline.IsZero() {
-		if t, err := c.FindTarget(ctx, ns); err != nil {
-			return err
-		} else if t.Kind == kube.Kit {
+	// A running collector keeps its settings when its objects are applied again.
+	running, err := c.ExistingCollector(ctx, ns)
+	if err != nil {
+		return err
+	}
+	if running != nil {
+		if !s.deadline.IsZero() {
 			return fmt.Errorf("a trace collector already runs in namespace %s; --duration applies to a new one: run tm-trace stop first", ns)
+		}
+		if running.Size != nil {
+			if s.maxSizeSet && running.Size.Cmp(size) != 0 {
+				return fmt.Errorf("a trace collector with a %s volume already runs in namespace %s; --max-size applies to a new one: run tm-trace stop first", running.Size, ns)
+			}
+			size = *running.Size
+		}
+		s.deadline, s.kserve = running.Deadline, s.kserve || running.KServe
+		if s.nodeSelector == nil {
+			s.nodeSelector = running.NodeSelector
+		}
+		if s.image == "" && running.Image != defaultCollectorImage() {
+			s.image = running.Image // a mirror from --collector-image
 		}
 	}
 	if s.openshift, err = c.IsOpenShift(); err != nil {
@@ -124,6 +143,9 @@ func startKube(ctx context.Context, o *options, s *startOptions, size resource.Q
 	}
 	if err := c.EnsureNamespace(ctx, ns); err != nil {
 		return err
+	}
+	if running != nil {
+		o.say("A trace collector already runs in namespace %s: it keeps its trace files and settings.", ns)
 	}
 	for _, obj := range col.Objects() {
 		if err := c.Apply(ctx, obj); err != nil {
@@ -141,6 +163,7 @@ func startKube(ctx context.Context, o *options, s *startOptions, size resource.Q
 	if s.kserve {
 		printKServeSettings(o, fmt.Sprintf("http://%s.%s.svc:%d%s", kube.Collector, ns, manifest.KServePort, manifest.KServePath))
 	}
+	printOtherSources(o, !s.kserve)
 	o.say("\nAfter the collection period, run: tm-trace analyze%s", nsFlag(ns))
 	return nil
 }
@@ -236,6 +259,7 @@ func startDocker(ctx context.Context, o *options, s *startOptions, size resource
 	sayDeadline(o, s.deadline)
 	o.say("")
 	printSourceSettings(o, fmt.Sprintf("http://%s:4317", host))
+	printOtherSources(o, false)
 	o.say("\nUse localhost instead of %s for sources on this host with host networking.", host)
 	o.say("\nAfter the collection period, run: tm-trace analyze --docker%s", dirFlag(o.dir))
 	return nil
@@ -275,10 +299,32 @@ func printKServeSettings(o *options, url string) {
       url: %s`, url)
 }
 
+// defaultCollectorImage is the collector image when --collector-image is not set.
+func defaultCollectorImage() string {
+	col, err := manifest.RenderCollector(manifest.CollectorOptions{Size: resource.MustParse(manifest.DefaultSize)})
+	if err != nil {
+		return ""
+	}
+	return col.Deployment.Spec.Template.Spec.Containers[0].Image
+}
+
+// printOtherSources points to the sources that need more than the endpoint.
+func printOtherSources(o *options, offerKServe bool) {
+	if offerKServe {
+		o.say(`
+  KServe without LMCache: run tm-trace start --kserve to add an input for
+  KServe's payload logger.`)
+	}
+	o.say(`
+  Other routers: send their OpenTelemetry records to the same endpoint, and
+  analyze them with tm-trace analyze --custom-format. See
+  https://github.com/tensormesh-production/kv-cache-trace-analysis#custom-trace-formats`)
+}
+
 func printSourceSettings(o *options, endpoint string) {
 	o.say(`Send traces to it:
 
-  LMCache: add these flags to the lmcache server command, or to
+  LMCache (vLLM or SGLang): add these flags to the lmcache server command, or to
   lmcache.mp.autostart.server_args when vLLM starts the server:
 
     --enable-token-trace --otlp-endpoint %[1]s
