@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
+	"k8s.io/streaming/pkg/httpstream"
 
 	"github.com/tensormesh-production/kv-cache-trace-analysis/internal/manifest"
 )
@@ -110,7 +111,13 @@ func (c *Client) podMetrics(ctx context.Context, ns, pod string) (string, error)
 		return "", err
 	}
 	url := c.K8s.CoreV1().RESTClient().Post().Resource("pods").Namespace(ns).Name(pod).SubResource("portforward").URL()
-	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, url)
+	websocket, err := portforward.NewSPDYOverWebsocketDialer(url, c.Config)
+	if err != nil {
+		return "", err
+	}
+	// As in kubectl port-forward: WebSocket first, which passes proxies that
+	// block SPDY, then SPDY for API servers without WebSocket support.
+	dialer := portforward.NewFallbackDialer(websocket, spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, url), trySPDY)
 	stop, ready := make(chan struct{}), make(chan struct{})
 	defer close(stop)
 	fw, err := portforward.NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{fmt.Sprintf("0:%d", metricsPort)}, stop, ready, io.Discard, io.Discard)
@@ -143,6 +150,11 @@ func (c *Client) podMetrics(ctx context.Context, ns, pod string) (string, error)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	return string(b), err
+}
+
+// trySPDY reports whether to port forward over SPDY after WebSocket failed.
+func trySPDY(err error) bool {
+	return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 }
 
 // ParseCounts reads the request record counters from the collector's
