@@ -6,8 +6,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -94,6 +97,52 @@ func (c *Client) CollectorHasKServe(ctx context.Context, ns string) (bool, error
 		return false, err
 	}
 	return manifest.HasKServe(cm.Data["config.yaml"]), nil
+}
+
+// CollectorSettings are the settings of a running trace collector that
+// tm-trace start keeps when it runs again.
+type CollectorSettings struct {
+	// Size is the size of its volume claim, nil if it has none.
+	Size *resource.Quantity
+	// Deadline is when it stops collecting, from --duration.
+	Deadline time.Time
+	// KServe is set when it has the input for KServe's payload logger.
+	KServe bool
+	// NodeSelector and Image are its pod's node selector and image.
+	NodeSelector map[string]string
+	Image        string
+}
+
+// ExistingCollector returns the settings of the trace collector in ns, or nil
+// if there is none.
+func (c *Client) ExistingCollector(ctx context.Context, ns string) (*CollectorSettings, error) {
+	d, err := c.K8s.AppsV1().Deployments(ns).Get(ctx, Collector, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	s := &CollectorSettings{NodeSelector: d.Spec.Template.Spec.NodeSelector}
+	if cs := d.Spec.Template.Spec.Containers; len(cs) > 0 {
+		s.Image = cs[0].Image
+	}
+	cm, err := c.K8s.CoreV1().ConfigMaps(ns).Get(ctx, Collector, metav1.GetOptions{})
+	if err == nil {
+		s.Deadline, _ = manifest.Deadline(cm.Data["config.yaml"])
+		s.KServe = manifest.HasKServe(cm.Data["config.yaml"])
+	} else if !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	pvc, err := c.K8s.CoreV1().PersistentVolumeClaims(ns).Get(ctx, Volume, metav1.GetOptions{})
+	if err == nil {
+		if q, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
+			s.Size = &q
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	return s, nil
 }
 
 // PlatformCollectorRunning reports whether the platform collector pod runs in ns.

@@ -36,7 +36,8 @@ func (c *Client) RunJob(ctx context.Context, job *batchv1.Job, timeout time.Dura
 	if err := c.deleteJob(ctx, job.Namespace, job.Name, true); err != nil {
 		return nil, err
 	}
-	if _, err := jobs.Create(ctx, job, metav1.CreateOptions{FieldManager: FieldManager}); err != nil {
+	created, err := jobs.Create(ctx, job, metav1.CreateOptions{FieldManager: FieldManager})
+	if err != nil {
 		return nil, fmt.Errorf("create job %s: %w", job.Name, err)
 	}
 	defer func() {
@@ -50,6 +51,7 @@ func (c *Client) RunJob(ctx context.Context, job *batchv1.Job, timeout time.Dura
 	defer cancel()
 	selector := "job-name=" + job.Name
 	var lastNote string
+	var refusedSince time.Time
 	for {
 		j, err := jobs.Get(ctx, job.Name, metav1.GetOptions{})
 		if err != nil {
@@ -70,11 +72,14 @@ func (c *Client) RunJob(ctx context.Context, job *batchv1.Job, timeout time.Dura
 			return log, &JobError{Log: log}
 		}
 		if pod, err := c.jobPod(ctx, job.Namespace, selector); err == nil {
+			refusedSince = time.Time{}
 			for _, s := range pod.Status.ContainerStatuses {
 				if w := s.State.Waiting; w != nil && failFast[w.Reason] {
 					return nil, fmt.Errorf("analyzer pod %s: %s: %s", pod.Name, w.Reason, w.Message)
 				}
 			}
+		} else if reason, ok := c.createRefusal(ctx, created); lasting(&refusedSince, ok) {
+			return nil, fmt.Errorf("the analyzer pod cannot be created: %s", reason)
 		}
 		if note := c.podProblem(ctx, job.Namespace, selector); note != "" && note != lastNote {
 			c.say("  %s", note)
@@ -90,6 +95,18 @@ func (c *Client) RunJob(ctx context.Context, job *batchv1.Job, timeout time.Dura
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+// createRefusal returns why the API server refused to create the Job's pod,
+// from the Job's FailedCreate events.
+func (c *Client) createRefusal(ctx context.Context, job *batchv1.Job) (string, bool) {
+	events, err := c.K8s.CoreV1().Events(job.Namespace).List(ctx, metav1.ListOptions{
+		FieldSelector: "involvedObject.uid=" + string(job.UID) + ",reason=FailedCreate",
+	})
+	if err != nil || len(events.Items) == 0 {
+		return "", false
+	}
+	return refusal(events.Items[len(events.Items)-1].Message)
 }
 
 // finished reports whether the Job ended, and whether it succeeded.

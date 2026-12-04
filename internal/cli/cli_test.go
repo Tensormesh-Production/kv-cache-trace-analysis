@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"sigs.k8s.io/yaml"
+
+	"github.com/tensormesh-production/kv-cache-trace-analysis/internal/kube"
 )
 
 func TestFormats(t *testing.T) {
@@ -143,6 +146,60 @@ func TestPlatformValues(t *testing.T) {
 	}
 	if !strings.Contains(traceOnValues, "- --enable-token-trace") || !strings.Contains(traceOffValues, "extraArgs: []") {
 		t.Error("values do not set the LMCache flag")
+	}
+}
+
+func TestHints(t *testing.T) {
+	if !partialLine(&kube.JobError{Log: []byte("INFO: ...\nUnterminated string starting at: line 1 column 91 (char 90)\n")}) {
+		t.Error("partialLine: want true for a JSON error")
+	}
+	if partialLine(&kube.JobError{Log: []byte("ValueError: No 'lmcache' trace records")}) || partialLine(errors.New("line 1 column 2 (char 1)")) {
+		t.Error("partialLine: want false for other errors")
+	}
+	if got := fileName("Qwen/Qwen3-0.6B"); got != "Qwen-Qwen3-0.6B" {
+		t.Errorf("fileName = %q", got)
+	}
+	for in, want := range map[string]string{"Qwen/Qwen3-0.6B": "Qwen/Qwen3-0.6B", "my model": "'my model'", "it's": `'it'\''s'`} {
+		if got := shellWord(in); got != want {
+			t.Errorf("shellWord(%q) = %q", in, got)
+		}
+	}
+	var out bytes.Buffer
+	o := &options{out: &out}
+	printOtherSources(o, true)
+	if s := out.String(); !strings.Contains(s, "tm-trace start --kserve") || !strings.Contains(s, "tm-trace analyze --custom-format") {
+		t.Errorf("printOtherSources on Kubernetes:\n%s", s)
+	}
+	out.Reset()
+	printOtherSources(o, false)
+	if s := out.String(); strings.Contains(s, "KServe") || !strings.Contains(s, "Other routers") {
+		t.Errorf("printOtherSources with Docker or --kserve:\n%s", s)
+	}
+}
+
+// A report of several models names them and prints one command per model;
+// with --model, the report file name includes the model.
+func TestReportModels(t *testing.T) {
+	report := []byte(`<p id="meta">x</p><script id="data" type="application/json">{"meta": "300 requests, 383,933 tokens, model(s): model-a, Qwen/Qwen3-0.6B", "cells": {}}</script>`)
+	if got := strings.Join(reportModels(report), "|"); got != "model-a|Qwen/Qwen3-0.6B" {
+		t.Errorf("reportModels = %q", got)
+	}
+	var out bytes.Buffer
+	o := &options{out: &out}
+	a := &analyzeOptions{outputDir: t.TempDir(), again: "tm-trace analyze -n test"}
+	if _, err := handleResult(o, a, "lmcache", report, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"report-lmcache.html", "tm-trace analyze -n test --format lmcache --model model-a\n", "--model Qwen/Qwen3-0.6B\n"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, out.String())
+		}
+	}
+	out.Reset()
+	a.model = "Qwen/Qwen3-0.6B"
+	path, err := handleResult(o, a, "lmcache", report, nil, false)
+	if err != nil || filepath.Base(path) != "report-lmcache-Qwen-Qwen3-0.6B.html" || strings.Contains(out.String(), "--model") {
+		t.Errorf("with --model: %s, %v\n%s", path, err, out.String())
 	}
 }
 

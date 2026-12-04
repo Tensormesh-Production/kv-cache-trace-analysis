@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -25,7 +27,12 @@ type analyzeOptions struct {
 	format, customFormat, model, analyzerArgs string
 	image, pull, memory, cpus, outputDir      string
 	timeout                                   time.Duration
+	// again is the command that analyzes the same traces, for printed hints.
+	again string
 }
+
+// retryDelay is the wait before analyzing again after a partial last line.
+const retryDelay = 15 * time.Second
 
 var formatNames = map[string]string{"lmcache": "LMCache", "dynamo": "Dynamo", "kserve": "KServe", "custom": "custom"}
 
@@ -179,6 +186,7 @@ func analyzeKube(ctx context.Context, o *options, a *analyzeOptions, formats []s
 			return err
 		}
 	}
+	a.again = "tm-trace analyze" + nsFlag(t.Namespace)
 	var reports []string
 	for _, format := range formats {
 		job, err := manifest.RenderAnalyzer(jobFormat(format), manifest.AnalyzerOptions{
@@ -197,6 +205,15 @@ func analyzeKube(ctx context.Context, o *options, a *analyzeOptions, formats []s
 		}
 		o.say("Analyzing %s traces in namespace %s...", formatNames[format], t.Namespace)
 		log, err := c.RunJob(ctx, job, a.timeout)
+		if err != nil && strings.Contains(err.Error(), "exceeded quota") && (strings.Contains(err.Error(), "cpu") || strings.Contains(err.Error(), "memory")) {
+			return fmt.Errorf("%w; lower --cpus or --memory to fit the quota", err)
+		}
+		if partialLine(err) {
+			if err := waitToRetry(ctx, o); err != nil {
+				return err
+			}
+			log, err = c.RunJob(ctx, job, a.timeout)
+		}
 		path, err := handleResult(o, a, format, log, err, explicit)
 		if err != nil {
 			return err
@@ -224,27 +241,38 @@ func analyzeDocker(ctx context.Context, o *options, a *analyzeOptions, formats [
 		}
 		image = job.Spec.Template.Spec.Containers[0].Image
 	}
+	a.again = "tm-trace analyze --docker" + dirFlag(o.dir)
 	var reports []string
 	for _, format := range formats {
 		if !o.dryRun {
 			o.say("Analyzing %s traces in %s...", formatNames[format], traceDir(o.dir))
 		}
-		log, err := rt.Analyze(ctx, container.AnalyzeOptions{
-			Dir: o.dir, Format: format, Image: image, Pull: a.pull, AnalyzerArgs: a.args(),
-			Memory: dockerMemory(a.memory), CPUs: a.cpus, CustomFormat: a.customFormat, DryRun: o.dryRun,
-		})
+		run := func() ([]byte, error) {
+			log, err := rt.Analyze(ctx, container.AnalyzeOptions{
+				Dir: o.dir, Format: format, Image: image, Pull: a.pull, AnalyzerArgs: a.args(),
+				Memory: dockerMemory(a.memory), CPUs: a.cpus, CustomFormat: a.customFormat, DryRun: o.dryRun,
+			})
+			var runErr *container.RunError
+			switch {
+			case errors.As(err, &runErr):
+				err = &kube.JobError{Log: runErr.Log}
+			case errors.Is(err, container.ErrOutOfMemory):
+				err = kube.ErrOutOfMemory
+			}
+			return log, err
+		}
+		log, err := run()
 		if o.dryRun {
 			if err != nil {
 				return err
 			}
 			continue
 		}
-		var run *container.RunError
-		switch {
-		case errors.As(err, &run):
-			err = &kube.JobError{Log: run.Log}
-		case errors.Is(err, container.ErrOutOfMemory):
-			err = kube.ErrOutOfMemory
+		if partialLine(err) {
+			if err := waitToRetry(ctx, o); err != nil {
+				return err
+			}
+			log, err = run()
 		}
 		path, err := handleResult(o, a, format, log, err, explicit)
 		if err != nil {
@@ -262,11 +290,25 @@ func handleResult(o *options, a *analyzeOptions, format string, log []byte, err 
 	var jobErr *kube.JobError
 	switch {
 	case err == nil:
-		path := filepath.Join(a.outputDir, "report-"+format+".html")
+		name := "report-" + format
+		if a.model != "" {
+			name += "-" + fileName(a.model)
+		}
+		path := filepath.Join(a.outputDir, name+".html")
 		if err := os.WriteFile(path, log, 0o644); err != nil {
 			return "", err
 		}
 		o.say("  Saved %s", path)
+		if models := reportModels(log); len(models) > 1 && a.model == "" {
+			source := " --format " + format
+			if format == "custom" {
+				source = " --custom-format " + shellWord(a.customFormat)
+			}
+			o.say("  Models do not share a KV cache. For one report per model, run:")
+			for _, m := range models {
+				o.say("    %s%s --model %s", a.again, source, shellWord(m))
+			}
+		}
 		return path, nil
 	case errors.Is(err, kube.ErrOutOfMemory):
 		return "", fmt.Errorf("the analyzer ran out of memory with --memory %s: raise --memory, or analyze one model with --model", a.memory)
@@ -293,9 +335,71 @@ func finishReports(o *options, reports []string, explicit bool) error {
 		return errors.New("no trace records found: check the trace source settings, and that nothing blocks port 4317 to the collector")
 	}
 	if len(reports) > 0 {
-		o.say("\nOpen a report in a browser: open %s on macOS, xdg-open %s on Linux.", reports[0], reports[0])
+		o.say("\nOpen a report in a browser: %s %s", openCommand(runtime.GOOS), reports[0])
 	}
 	return nil
+}
+
+// openCommand opens a file in the default browser on goos.
+func openCommand(goos string) string {
+	switch goos {
+	case "darwin":
+		return "open"
+	case "windows":
+		return "start"
+	}
+	return "xdg-open"
+}
+
+// partialLine reports whether the analysis stopped at a line that the
+// collector was still writing: the analyzer prints the JSON error.
+func partialLine(err error) bool {
+	var jobErr *kube.JobError
+	return errors.As(err, &jobErr) && jsonError.Match(jobErr.Log)
+}
+
+var jsonError = regexp.MustCompile(`: line \d+ column \d+ \(char \d+\)`)
+
+// waitToRetry waits before the trace files are analyzed again.
+func waitToRetry(ctx context.Context, o *options) error {
+	o.say("  The newest trace file was still being written. Analyzing again in %s...", retryDelay)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(retryDelay):
+		return nil
+	}
+}
+
+// reportModels returns the model names in a report, from its summary line.
+func reportModels(report []byte) []string {
+	m := reportModelsPattern.FindSubmatch(report)
+	if m == nil {
+		return nil
+	}
+	return strings.Split(string(m[1]), ", ")
+}
+
+var reportModelsPattern = regexp.MustCompile(`"meta": "[^"]*model\(s\): ([^"]+)"`)
+
+const wordChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+
+// fileName turns a model name, such as Qwen/Qwen3-8B, into part of a file name.
+func fileName(s string) string {
+	return strings.Map(func(r rune) rune {
+		if strings.ContainsRune(wordChars, r) {
+			return r
+		}
+		return '-'
+	}, s)
+}
+
+// shellWord quotes s for a shell command line when it is not a plain word.
+func shellWord(s string) string {
+	if s != "" && strings.Trim(s, wordChars+"/:") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // findTarget picks the collector: the namespace given, else trace-analysis,

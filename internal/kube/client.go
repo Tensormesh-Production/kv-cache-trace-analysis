@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -156,11 +157,19 @@ func (c *Client) WaitDeployment(ctx context.Context, ns, name string, timeout ti
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var lastNote string
+	var refusedSince time.Time
 	for {
 		d, err := c.K8s.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
 		if err == nil && d.Status.ObservedGeneration >= d.Generation &&
 			d.Status.UpdatedReplicas >= 1 && d.Status.AvailableReplicas >= 1 && d.Status.UnavailableReplicas == 0 {
 			return nil
+		}
+		reason, refused := "", false
+		if err == nil {
+			reason, refused = replicaFailure(d)
+		}
+		if lasting(&refusedSince, refused) {
+			return fmt.Errorf("the %s pod cannot be created: %s", name, reason)
 		}
 		if note := c.podProblem(ctx, ns, "app.kubernetes.io/name="+name); note != "" && note != lastNote {
 			c.say("  %s", note)
@@ -192,11 +201,48 @@ func (c *Client) podProblem(ctx context.Context, ns, selector string) string {
 	if p.Status.Phase == corev1.PodPending {
 		for _, cond := range p.Status.Conditions {
 			if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse && cond.Message != "" {
+				if strings.Contains(cond.Message, "unbound immediate PersistentVolumeClaims") {
+					return fmt.Sprintf("pod %s is waiting for its volume to be created", p.Name)
+				}
 				return fmt.Sprintf("pod %s is waiting for a node: %s", p.Name, cond.Message)
 			}
 		}
 	}
 	return ""
+}
+
+// refusal returns why the API server refused to create a pod, such as an
+// exceeded quota or a pod security policy, from a FailedCreate message.
+func refusal(msg string) (string, bool) {
+	_, reason, ok := strings.Cut(msg, " is forbidden: ")
+	return reason, ok
+}
+
+// replicaFailure returns why the API server refuses to create the deployment's pod.
+func replicaFailure(d *appsv1.Deployment) (string, bool) {
+	for _, cond := range d.Status.Conditions {
+		if cond.Type == appsv1.DeploymentReplicaFailure && cond.Status == corev1.ConditionTrue {
+			return refusal(cond.Message)
+		}
+	}
+	return "", false
+}
+
+// refusalGrace is how long a refusal to create a pod lasts before a wait ends:
+// a quota can count a deleted pod for a few seconds.
+var refusalGrace = 30 * time.Second
+
+// lasting reports whether a refusal, seen now if refused, has lasted
+// refusalGrace. since holds when it was first seen.
+func lasting(since *time.Time, refused bool) bool {
+	switch {
+	case !refused:
+		*since = time.Time{}
+		return false
+	case since.IsZero():
+		*since = time.Now()
+	}
+	return time.Since(*since) >= refusalGrace
 }
 
 func metaOf(obj runtime.Object) (metav1.Object, error) {
